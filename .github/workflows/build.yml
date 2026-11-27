@@ -1,0 +1,375 @@
+name: Build AAC v2 APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.7
+      - name: Generate project files
+        run: |
+          mkdir -p .
+          cat > settings.gradle.kts <<'EOF_FILE'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "AacV2App"
+          include(":app")
+          EOF_FILE
+          mkdir -p .
+          cat > build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF_FILE
+          mkdir -p .
+          cat > gradle.properties <<'EOF_FILE'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=true
+          EOF_FILE
+          mkdir -p app
+          cat > app/build.gradle.kts <<'EOF_FILE'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+
+          android {
+              namespace = "com.example.aacenc"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.aacenc"
+                  minSdk = 29
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+
+          dependencies {
+              implementation("androidx.core:core-ktx:1.13.1")
+              implementation("androidx.activity:activity-ktx:1.9.1")
+          }
+          EOF_FILE
+          mkdir -p app/src/main
+          cat > app/src/main/AndroidManifest.xml <<'EOF_FILE'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="AAC v2 Encoder"
+                  android:theme="@android:style/Theme.Material.Light.DarkActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/aacenc
+          cat > app/src/main/java/com/example/aacenc/AacV2Encoder.kt <<'EOF_FILE'
+          package com.example.aacenc
+
+          import android.content.Context
+          import android.media.MediaCodec
+          import android.media.MediaCodecInfo
+          import android.media.MediaCodecList
+          import android.media.MediaExtractor
+          import android.media.MediaFormat
+          import android.media.MediaMuxer
+          import android.net.Uri
+          import java.io.File
+          import java.nio.ByteBuffer
+          import java.nio.ByteOrder
+
+          /** Decode any audio -> stereo PCM16 -> SOFTWARE HE-AAC v2 (AAC+PS) -> .m4a */
+          object AacV2Encoder {
+
+              private val SUPPORTED_RATES = setOf(8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)
+
+              fun findSoftwareEncoder(): String {
+                  val info = MediaCodecList(MediaCodecList.ALL_CODECS).codecInfos.firstOrNull { c ->
+                      c.isEncoder && c.isSoftwareOnly &&
+                          c.supportedTypes.any { it.equals(MediaFormat.MIMETYPE_AUDIO_AAC, true) }
+                  } ?: throw IllegalStateException("No software AAC encoder found")
+                  return info.name
+              }
+
+              fun encode(ctx: Context, input: Uri, out: File, kbps: Int, onProgress: (Int) -> Unit) {
+                  val extractor = MediaExtractor()
+                  extractor.setDataSource(ctx, input, null)
+                  var track = -1
+                  var inFmt: MediaFormat? = null
+                  for (i in 0 until extractor.trackCount) {
+                      val f = extractor.getTrackFormat(i)
+                      if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                          track = i; inFmt = f; break
+                      }
+                  }
+                  if (track < 0 || inFmt == null) throw IllegalArgumentException("No audio track in file")
+                  extractor.selectTrack(track)
+                  val fmt: MediaFormat = inFmt
+                  val durationUs = if (fmt.containsKey(MediaFormat.KEY_DURATION)) fmt.getLong(MediaFormat.KEY_DURATION) else 0L
+
+                  val dec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+                  dec.configure(fmt, null, null, 0)
+                  dec.start()
+
+                  var enc: MediaCodec? = null
+                  val muxer = MediaMuxer(out.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+                  var muxStarted = false
+                  var muxTrack = -1
+                  var sampleRate = 0
+                  var channels = 2
+                  var samplesFed = 0L
+                  val encInfo = MediaCodec.BufferInfo()
+                  val decInfo = MediaCodec.BufferInfo()
+
+                  fun drainEnc(): Boolean {
+                      val e = enc ?: return false
+                      while (true) {
+                          val oi = e.dequeueOutputBuffer(encInfo, 0)
+                          when {
+                              oi == MediaCodec.INFO_TRY_AGAIN_LATER -> return false
+                              oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                  muxTrack = muxer.addTrack(e.outputFormat)
+                                  muxer.start(); muxStarted = true
+                              }
+                              oi >= 0 -> {
+                                  val b = e.getOutputBuffer(oi)!!
+                                  if (encInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG != 0) encInfo.size = 0
+                                  if (encInfo.size > 0 && muxStarted) muxer.writeSampleData(muxTrack, b, encInfo)
+                                  val eos = encInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                                  e.releaseOutputBuffer(oi, false)
+                                  if (eos) return true
+                              }
+                          }
+                      }
+                  }
+
+                  fun initEncoder(rate: Int) {
+                      if (rate !in SUPPORTED_RATES)
+                          throw IllegalArgumentException("Sample rate $rate Hz not supported (use 8k-48k source)")
+                      val f = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, 2)
+                      f.setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectHE_PS)
+                      f.setInteger(MediaFormat.KEY_BIT_RATE, kbps * 1000)
+                      f.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, 16384)
+                      val e = MediaCodec.createByCodecName(findSoftwareEncoder())
+                      e.configure(f, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
+                      e.start()
+                      enc = e
+                      sampleRate = rate
+                  }
+
+                  fun toStereo(buf: ByteBuffer, ch: Int): ByteArray {
+                      val sb = buf.order(ByteOrder.LITTLE_ENDIAN).asShortBuffer()
+                      val frames = sb.remaining() / ch
+                      val o = ByteBuffer.allocate(frames * 4).order(ByteOrder.LITTLE_ENDIAN)
+                      for (i in 0 until frames) {
+                          val l = sb.get()
+                          var r = l
+                          if (ch >= 2) r = sb.get()
+                          for (k in 2 until ch) sb.get()
+                          o.putShort(l); o.putShort(r)
+                      }
+                      return o.array()
+                  }
+
+                  fun feed(pcm: ByteArray) {
+                      var off = 0
+                      while (off < pcm.size) {
+                          val e = enc!!
+                          val ii = e.dequeueInputBuffer(5000)
+                          if (ii < 0) { drainEnc(); continue }
+                          val ib = e.getInputBuffer(ii)!!
+                          ib.clear()
+                          val n = minOf(ib.remaining(), pcm.size - off)
+                          ib.put(pcm, off, n)
+                          val pts = samplesFed * 1_000_000L / sampleRate
+                          e.queueInputBuffer(ii, 0, n, pts, 0)
+                          samplesFed += n / 4
+                          off += n
+                      }
+                  }
+
+                  fun feedEos() {
+                      val e = enc!!
+                      while (true) {
+                          val ii = e.dequeueInputBuffer(5000)
+                          if (ii < 0) { drainEnc(); continue }
+                          e.queueInputBuffer(ii, 0, 0, samplesFed * 1_000_000L / sampleRate,
+                              MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                          return
+                      }
+                  }
+
+                  try {
+                      var extractorDone = false
+                      var decoderDone = false
+                      var encDone = false
+                      while (!encDone) {
+                          if (!extractorDone) {
+                              val ii = dec.dequeueInputBuffer(0)
+                              if (ii >= 0) {
+                                  val ib = dec.getInputBuffer(ii)!!
+                                  val n = extractor.readSampleData(ib, 0)
+                                  if (n < 0) {
+                                      dec.queueInputBuffer(ii, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                      extractorDone = true
+                                  } else {
+                                      dec.queueInputBuffer(ii, 0, n, extractor.sampleTime, 0)
+                                      extractor.advance()
+                                  }
+                              }
+                          }
+                          if (!decoderDone) {
+                              val oi = dec.dequeueOutputBuffer(decInfo, 10_000)
+                              when {
+                                  oi == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                      val of = dec.outputFormat
+                                      channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                                      if (enc == null) initEncoder(of.getInteger(MediaFormat.KEY_SAMPLE_RATE))
+                                  }
+                                  oi >= 0 -> {
+                                      if (enc == null) {
+                                          val of = dec.outputFormat
+                                          channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                                          initEncoder(of.getInteger(MediaFormat.KEY_SAMPLE_RATE))
+                                      }
+                                      if (decInfo.size > 0) {
+                                          feed(toStereo(dec.getOutputBuffer(oi)!!, channels))
+                                          if (durationUs > 0)
+                                              onProgress((decInfo.presentationTimeUs * 100 / durationUs).toInt().coerceIn(0, 100))
+                                      }
+                                      val eos = decInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
+                                      dec.releaseOutputBuffer(oi, false)
+                                      if (eos) { decoderDone = true; if (enc != null) feedEos() }
+                                  }
+                              }
+                          }
+                          if (drainEnc()) encDone = true
+                      }
+                      onProgress(100)
+                  } finally {
+                      try { dec.stop() } catch (_: Exception) {}
+                      dec.release()
+                      try { enc?.stop() } catch (_: Exception) {}
+                      enc?.release()
+                      try { if (muxStarted) muxer.stop() } catch (_: Exception) {}
+                      muxer.release()
+                      extractor.release()
+                  }
+              }
+          }
+          EOF_FILE
+          mkdir -p app/src/main/java/com/example/aacenc
+          cat > app/src/main/java/com/example/aacenc/MainActivity.kt <<'EOF_FILE'
+          package com.example.aacenc
+
+          import android.content.ContentValues
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.MediaStore
+          import android.view.Gravity
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ProgressBar
+          import android.widget.SeekBar
+          import android.widget.TextView
+          import androidx.activity.ComponentActivity
+          import androidx.activity.result.contract.ActivityResultContracts
+          import java.io.File
+
+          class MainActivity : ComponentActivity() {
+
+              private var inputUri: Uri? = null
+              private var kbps = 24
+              private lateinit var status: TextView
+              private lateinit var bar: ProgressBar
+              private lateinit var convertBtn: Button
+
+              private val picker = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+                  if (uri != null) { inputUri = uri; status.text = "Selected:\n$uri" }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (16 * resources.displayMetrics.density).toInt()
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad, pad, pad)
+                      gravity = Gravity.TOP
+                  }
+                  val pick = Button(this).apply { text = "Select audio file"; setOnClickListener { picker.launch("audio/*") } }
+                  val label = TextView(this).apply { text = "Bitrate: $kbps kbps"; textSize = 18f }
+                  val seek = SeekBar(this).apply {
+                      max = 42            // 6..48
+                      progress = kbps - 6
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, p: Int, u: Boolean) {
+                              kbps = p + 6; label.text = "Bitrate: $kbps kbps"
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) {}
+                      })
+                  }
+                  convertBtn = Button(this).apply { text = "Convert to HE-AAC v2"; setOnClickListener { convert() } }
+                  bar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+                  status = TextView(this).apply { text = "Pick a file to start" }
+                  listOf(pick, label, seek, convertBtn, bar, status).forEach { root.addView(it) }
+                  setContentView(root)
+              }
+
+              private fun convert() {
+                  val uri = inputUri ?: run { status.text = "Select a file first"; return }
+                  convertBtn.isEnabled = false
+                  status.text = "Encoding (software ${runCatching { AacV2Encoder.findSoftwareEncoder() }.getOrDefault("?")})..."
+                  val rate = kbps
+                  Thread {
+                      val tmp = File(cacheDir, "out_${System.currentTimeMillis()}.m4a")
+                      try {
+                          AacV2Encoder.encode(this, uri, tmp, rate) { p -> runOnUiThread { bar.progress = p } }
+                          val name = "aacv2_${rate}kbps_${System.currentTimeMillis()}.m4a"
+                          val cv = ContentValues().apply {
+                              put(MediaStore.Audio.Media.DISPLAY_NAME, name)
+                              put(MediaStore.Audio.Media.MIME_TYPE, "audio/mp4")
+                              put(MediaStore.Audio.Media.RELATIVE_PATH, "Music/AacV2")
+                          }
+                          val dst = contentResolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, cv)!!
+                          contentResolver.openOutputStream(dst)!!.use { o -> tmp.inputStream().use { it.copyTo(o) } }
+                          runOnUiThread { status.text = "Done ✔\nMusic/AacV2/$name\nSize: ${tmp.length() / 1024} KB" }
+                      } catch (e: Throwable) {
+                          runOnUiThread { status.text = "Error: ${e.message}" }
+                      } finally {
+                          tmp.delete()
+                          runOnUiThread { convertBtn.isEnabled = true }
+                      }
+                  }.start()
+              }
+          }
+          EOF_FILE
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-debug
+          path: app/build/outputs/apk/debug/app-debug.apk
